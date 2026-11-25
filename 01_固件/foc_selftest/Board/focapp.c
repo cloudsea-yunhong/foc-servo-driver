@@ -1,30 +1,7 @@
-/**
- * @file    focapp.c
- * @brief   FOC servo application - three cascade loops on a DRV8316 board
+/* focapp.c 外设初始化、20 kHz ISR、1 kHz 控制步、状态机、串口命令
  *
- *  Timing architecture (this is the important part)
- *  ------------------------------------------------
- *  Every control period is derived from the TIM1 update interrupt, i.e. from
- *  the 168 MHz crystal through the PWM carrier.  Nothing in the control path
- *  depends on HAL_GetTick(), because its timebase proved unreliable on this
- *  board.
- *
- *      TIM1 update ISR @ 20 kHz
- *          every call      -> ADC sampling + current loop (20 kHz)
- *          every 20th call -> set the 1 kHz flag for the outer loops
- *
- *  Current sensing
- *  ---------------
- *  DRV8316 uses LOW-SIDE shunts, so the phase current is only visible while
- *  the low-side FET conducts.  The injected ADC group is triggered from
- *  software a few microseconds after the PWM update, which lets the switching
- *  ringing settle and lands inside the low-side conduction window.
- *
- *  States
- *  ------
- *      IDLE -> ALIGN -> (IDLE)
- *                 \-> OPENLOOP / TORQUE / VELOCITY / POSITION
- */
+ * 时序：全部控制周期来自 TIM1 更新中断，不用 HAL_GetTick（时基不可靠）。
+ * 电流：DRV8316 为低侧采样，必须在低边 MOSFET 导通窗口内采。 */
 
 #include "focapp.h"
 #include "main.h"
@@ -38,25 +15,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ================================================================== */
-/* Local constants                                                     */
-/* ================================================================== */
-/* CS1 reads ~0.18 V low on this board -> reconstruct phase A instead */
+/* CS1 读数异常，改用两相重构 */
 #define USE_TWO_SHUNT       1
 
-#define ISR_DIV_1KHZ        20u         /* 20 kHz / 20 = 1 kHz              */
+#define ISR_DIV_1KHZ        20u         /* 20 kHz ÷ 20 = 1 kHz */
 
-#define ALIGN_VOLTAGE       1.0f        /* Volts applied during alignment   */
-#define ALIGN_TIME_ISR      (20000u)    /* 1 s at 20 kHz                    */
+#define ALIGN_VOLTAGE       1.0f        /* 对齐时施加的电压 [V] */
+#define ALIGN_TIME_ISR      (20000u)    /* 20 kHz 下计 1 秒 */
 
-#define OL_RAMP_ISR         (20000u)    /* 1 s frequency ramp */
-#define OL_F_START          0.5f        /* Hz electrical */
-#define OL_F_TARGET         3.0f        /* Hz electrical -> 26 rpm */
-#define OL_VOLTAGE          5.0f        /* Volts - below this the rotor does not break away */
+#define OL_RAMP_ISR         (20000u)    /* 频率斜坡持续 1 秒 */
+#define OL_F_START          0.5f        /* 起始电频率 [Hz] */
+#define OL_F_TARGET         3.0f        /* 目标电频率 [Hz]，约 26 rpm */
+#define OL_VOLTAGE          5.0f        /* [V] 低于这个值转子起不来 */
 
-/* ================================================================== */
-/* Handles / state                                                     */
-/* ================================================================== */
 static TIM_HandleTypeDef  s_htim1;
 static TIM_HandleTypeDef  s_htim3;
 static UART_HandleTypeDef s_huart2;
@@ -74,44 +45,41 @@ typedef enum {
 
 static volatile app_state_t s_state;
 
-/* ---- ISR domain ---- */
-static volatile uint32_t s_isr_count;        /* total TIM1 interrupts      */
+/* ---- 中断域 ---- */
+static volatile uint32_t s_isr_count;        /* TIM1 中断累计次数 */
 static volatile uint32_t s_align_cnt;
 static volatile uint32_t s_ol_cnt;
 
-static volatile float    s_theta_e;          /* electrical angle [rad]     */
-static volatile float    s_theta_ol;         /* open-loop angle [rad]      */
-static volatile float    s_align_vd;         /* voltage forced in ALIGN    */
+static volatile float    s_theta_e;          /* 电角度 [rad] */
+static volatile float    s_theta_ol;         /* 开环角度 [rad] */
+static volatile float    s_align_vd;         /* 对齐时强加的电压 */
 
 static volatile uint16_t s_raw[3];
-static volatile float    s_ia, s_ib, s_ic;   /* measured phase currents    */
-static volatile float    s_id, s_iq;         /* after Park                 */
+static volatile float    s_ia, s_ib, s_ic;   /* 实测相电流 */
+static volatile float    s_id, s_iq;         /* Park 变换后 */
 
 static volatile uint16_t s_ccr[3];
 
-/* ---- encoder ---- */
+/* ---- 编码器 ---- */
 static int16_t  s_enc_last;
-static int32_t  s_enc_total;                 /* signed, multi-turn         */
-static float    s_mech_angle;                /* rad, continuous            */
-static float    s_mech_vel;                  /* rad/s                      */
+static int32_t  s_enc_total;                 /* 带符号，可跨多圈 */
+static float    s_mech_angle;                /* 机械角 [rad]，连续累加 */
+static float    s_mech_vel;                  /* 机械角速度 [rad/s] */
 
-/* ---- calibration / alignment ---- */
+/* ---- 校准 / 对齐 ---- */
 static uint16_t s_zero[3];
-static float    s_elec_offset;               /* encoder -> electrical zero */
-static float    s_mech_at_align;             /* mechanical angle at align  */
+static float    s_elec_offset;               /* 编码器到电角度零点的偏置 */
+static float    s_mech_at_align;             /* 对齐时的机械角 */
 
-/* ---- outer loop bookkeeping ---- */
+/* ---- 外环计时 ---- */
 static volatile uint8_t s_tick_1khz;
 static uint32_t s_last_step;
 static uint32_t s_last_telemetry;
-static uint32_t s_telemetry_ms = 250u;   /* telemetry period, settable with F<ms> */
+static uint32_t s_telemetry_ms = 250u;   /* 遥测周期，可用 F<ms> 设置 */
 static uint32_t s_last_vel;
 static uint32_t s_last_pos;
 
 
-/* ================================================================== */
-/* UART receive ring buffer                                            */
-/* ================================================================== */
 #define RX_RING_SIZE   64u
 
 static volatile uint8_t  s_rx_ring[RX_RING_SIZE];
@@ -126,7 +94,7 @@ static volatile uint16_t s_tx_tail;
 
 void USART2_IRQHandler(void)
 {
-    /* ---- transmit: drain the ring buffer ---- */
+    /* ---- 发送：把环形缓冲排空 ---- */
     if (USART2->SR & USART_SR_TXE) {
         if (s_tx_tail != s_tx_head) {
             USART2->DR = s_tx_ring[s_tx_tail];
@@ -145,7 +113,7 @@ void USART2_IRQHandler(void)
         }
     }
     if (USART2->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) {
-        (void)USART2->DR;                       /* clear the error flags */
+        (void)USART2->DR;                       /* 清错误标志 */
     }
 }
 
@@ -158,9 +126,6 @@ static int rx_get(uint8_t *out)
     s_rx_tail = (uint16_t)((s_rx_tail + 1u) % RX_RING_SIZE);
     return 1;
 }
-/* ================================================================== */
-/* UART                                                                */
-/* ================================================================== */
 static void uart2_init(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -185,16 +150,13 @@ static void uart2_init(void)
     s_huart2.Init.OverSampling = UART_OVERSAMPLING_16;
     HAL_UART_Init(&s_huart2);
 
-    /* RX interrupt + ring buffer: the 100 ms telemetry blocks for ~17 ms
-     * inside HAL_UART_Transmit, and any byte arriving in that window was
-     * being dropped, which is why commands were randomly ignored. */
+    /* 中断 + 环形缓冲：阻塞发送期间到达的命令字节会被丢掉 */
     __HAL_UART_ENABLE_IT(&s_huart2, UART_IT_RXNE);
     HAL_NVIC_SetPriority(USART2_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(USART2_IRQn);
 }
 
-/* 状态编号 -> 中文名称（GBK 字节，串口助手按 GBK 解析） */
-/* state id -> short label (ASCII: AC6 cannot emit multibyte literals) */
+/* 状态号 -> 短标签（ASCII：AC6 不能发多字节字面量） */
 static const char *state_name(unsigned st)
 {
     switch (st) {
@@ -236,7 +198,7 @@ static void log_printf(const char *fmt, ...)
     }
 }
 
-/* integer-only float printing (newlib-nano has no float printf) */
+/* newlib-nano 没有浮点 printf，手工拆整数和小数 */
 static void log_f2(const char *tag, float v)
 {
     long whole = (long)v;
@@ -245,9 +207,6 @@ static void log_f2(const char *tag, float v)
     log_printf("%s=%ld.%02ld ", tag, whole, frac);
 }
 
-/* ================================================================== */
-/* EN                                                                  */
-/* ================================================================== */
 static void en_init(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -266,11 +225,7 @@ static void en_off(void)
     HAL_GPIO_WritePin(GPIO_EN_PORT, PIN_EN, GPIO_PIN_RESET);
 }
 
-/* ================================================================== */
-/* Sampling marker on PB0 - only used for the logic-analyser capture   */
-/* ================================================================== */
-
-/* Encoder mirror: PB1 = A copy, PB2 = B copy, refreshed at 20 kHz */
+/* PB0 采样标记、PB1/PB12 编码器镜像，给逻辑分析仪看 */
 static void enc_mirror_init(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -295,9 +250,6 @@ static void mark_init(void)
     HAL_GPIO_WritePin(GPIO_MARK_PORT, PIN_MARK, GPIO_PIN_RESET);
 }
 
-/* ================================================================== */
-/* TIM1 - PWM + 20 kHz update interrupt + ADC trigger                  */
-/* ================================================================== */
 static void tim1_pwm_init(void)
 {
     GPIO_InitTypeDef        gpio = {0};
@@ -320,7 +272,7 @@ static void tim1_pwm_init(void)
     s_htim1.Init.CounterMode       = TIM_COUNTERMODE_CENTERALIGNED1;
     s_htim1.Init.Period            = PWM_ARR;
     s_htim1.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    s_htim1.Init.RepetitionCounter = 1;   /* 1 update per PWM period */
+    s_htim1.Init.RepetitionCounter = 1;   /* 每个 PWM 周期一次更新 */
     s_htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
     HAL_TIM_PWM_Init(&s_htim1);
 
@@ -337,8 +289,7 @@ static void tim1_pwm_init(void)
     HAL_TIM_PWM_ConfigChannel(&s_htim1, &oc, TIM_CHANNEL_2);
     HAL_TIM_PWM_ConfigChannel(&s_htim1, &oc, TIM_CHANNEL_3);
 
-    /* TRGO = update, so the ADC could be triggered by hardware later.
-     * For now the injected group is started by software inside the ISR. */
+    /* TRGO=update，留给将来硬件触发 ADC */
     msc.MasterOutputTrigger = TIM_TRGO_UPDATE;
     msc.MasterSlaveMode     = TIM_MASTERSLAVEMODE_DISABLE;
     HAL_TIMEx_MasterConfigSynchronization(&s_htim1, &msc);
@@ -349,9 +300,6 @@ static void tim1_pwm_init(void)
     HAL_NVIC_EnableIRQ(TIM1_UP_TIM10_IRQn);
 }
 
-/* ================================================================== */
-/* TIM3 encoder                                                        */
-/* ================================================================== */
 static void tim3_encoder_init(void)
 {
     GPIO_InitTypeDef        gpio = {0};
@@ -391,21 +339,8 @@ static void tim3_encoder_init(void)
     HAL_TIMEx_MasterConfigSynchronization(&s_htim3, &msc);
 }
 
-/* ================================================================== */
-/* ADC1 - injected group, channels 10/11/12                           */
-/*                                                                     */
-/* The injected group is used because it has its own data registers    */
-/* (JDR1..3) and cannot be disturbed by the regular conversions.       */
-/* ================================================================== */
-/* ================================================================== */
-/* ADC1 - one channel at a time, software triggered (main loop only)   */
-/*                                                                     */
-/* This is the only configuration that has been proven to return real  */
-/* values on this board.  It is NOT synchronised with the PWM, so the  */
-/* readings may violate Ia+Ib+Ic=0 while current flows; the proper fix */
-/* is a hardware trigger from TIM1_CH4 (left as the next step, see the */
-/* project notes - the trigger itself needs checking with a scope).    */
-/* ================================================================== */
+/* ADC1：单通道软件触发。本板实测只有这个配置能读到真实值；
+ * 更好的是 TIM1 硬件触发 + DMA，尚未完成。 */
 
 static void adc1_init(void)
 {
@@ -423,7 +358,7 @@ static void adc1_init(void)
 
     ADC1->CR1 = 0;
     ADC1->CR2 = 0;
-    ADC1->SMPR1 = (1u << 0) | (1u << 3) | (1u << 6);   /* 15 cycles = 1.3 us */
+    ADC1->SMPR1 = (1u << 0) | (1u << 3) | (1u << 6);   /* 15 周期 = 1.3us */
     ADC1->SMPR2 = 0;
     ADC1->SQR1 = 0;
     ADC1->SQR2 = 0;
@@ -452,22 +387,17 @@ static uint16_t adc_read_ch(uint32_t ch)
     return 0xFFFFu;
 }
 
-/* Wait until the PWM counter is inside the low-side conduction window.
- *
- * With center-aligned PWM in mode 1 the outputs are HIGH around CNT = 0
- * and LOW around CNT = ARR.  The DRV8316 measures the phase current on
- * the LOW side, so the sample must be taken near the counter peak.  This
- * short wait guarantees exactly that - no external instrument needed. */
+/* 等 TIM1 计数器进入低边导通窗口（中心对齐模式下 CNT 接近峰值时输出为低） */
 static void wait_low_side_window(void)
 {
     uint32_t guard = 0;
 
-    /* start below the window */
+    /* 先退到窗口之前 */
     while (TIM1->CNT > (PWM_ARR / 4u) && guard++ < 20000u) {
         ;
     }
     guard = 0;
-    /* wait for the counter to climb into the low-side window */
+    /* 再等爬进窗口 */
     while (TIM1->CNT < (PWM_ARR * 5u / 8u) && guard++ < 20000u) {
         ;
     }
@@ -477,9 +407,7 @@ static int adc1_read_injected(uint16_t out[3])
 {
     wait_low_side_window();
 
-    /* Marker high for the whole conversion: on the analyser this pulse
-     * must sit inside the LOW period of the PWM - that is the low-side
-     * conduction window where the shunt actually carries the current. */
+    /* PB0 标出整个采样区间 */
     GPIOB->BSRR = GPIO_BSRR_BS_0;
 
     out[0] = adc_read_ch(10);
@@ -493,9 +421,6 @@ static int adc1_read_injected(uint16_t out[3])
     }
     return 0;
 }
-/* ================================================================== */
-/* Zero calibration                                                    */
-/* ================================================================== */
 static int cs_calibrate(void)
 {
     uint32_t acc[3] = {0, 0, 0};
@@ -526,9 +451,6 @@ static float cs_raw_to_amp(uint16_t raw, int ch)
     return (((float)d * ADC_VREF_V / ADC_MAX_COUNT) / CS_GAIN_V_PER_A);
 }
 
-/* ================================================================== */
-/* Encoder bookkeeping (called at 1 kHz)                               */
-/* ================================================================== */
 static void encoder_update(float dt)
 {
     int16_t now = (int16_t)TIM3->CNT;
@@ -541,16 +463,13 @@ static void encoder_update(float dt)
     dth = (float)d * ENC_ANGLE_PER_COUNT * (float)ENC_DIR_SIGN;
     s_mech_angle += dth;
 
-    /* velocity with a light low-pass, dt is exact (1 ms) */
+    /* 速度加一阶低通，dt 是精确的 1 ms */
     {
         float v = dth / dt;
         s_mech_vel += 0.12f * (v - s_mech_vel);
     }
 }
 
-/* ================================================================== */
-/* Apply three duties                                                  */
-/* ================================================================== */
 static inline void apply_duty(float du, float dv, float dw)
 {
     uint32_t a = (uint32_t)(du * (float)PWM_ARR);
@@ -575,15 +494,10 @@ static void output_zero(void)
     apply_duty(0.5f, 0.5f, 0.5f);
 }
 
-/* ================================================================== */
-/* 20 kHz update ISR: sampling + current loop + SVPWM                  */
-/*                                                                     */
-/* Rules: no HAL calls, no printf, no blocking. Everything below runs  */
-/* in about 10 us of the 50 us period.                                 */
-/* ================================================================== */
+/* 20 kHz 更新中断：不调 HAL、不打印、不阻塞，2us 内返回 */
 void TIM1_UP_TIM10_IRQHandler(void)
 {
-    /* copy encoder A/B levels to PB1/PB2 (20 kHz) */
+    /* 编码器电平镜像到 PB1/PB12 */
     {
         uint32_t idr = GPIOC->IDR;
         uint32_t bs  = 0u;
@@ -598,10 +512,7 @@ void TIM1_UP_TIM10_IRQHandler(void)
     __HAL_TIM_CLEAR_FLAG(&s_htim1, TIM_FLAG_UPDATE);
     s_isr_count++;
 
-    /* Deliberately tiny: push the duties and leave.  Everything else
-     * (ADC, Clarke, Park, PI, SVPWM) runs from the 1 kHz task below,
-     * because sampling the ADC inside this interrupt proved unreliable
-     * and long enough to overrun the 50 us budget. */
+    /* 只推占空比：在中断里采 ADC 实测不可靠，且会超出 50us 预算 */
     __HAL_TIM_SET_COMPARE(&s_htim1, TIM_CHANNEL_1, s_ccr[0]);
     __HAL_TIM_SET_COMPARE(&s_htim1, TIM_CHANNEL_2, s_ccr[1]);
     __HAL_TIM_SET_COMPARE(&s_htim1, TIM_CHANNEL_3, s_ccr[2]);
@@ -611,9 +522,6 @@ void TIM1_UP_TIM10_IRQHandler(void)
     }
 }
 
-/* ================================================================== */
-/* 1 kHz control step: sampling + current loop + SVPWM                 */
-/* ================================================================== */
 static void foc_step_1khz(float dt)
 {
     uint16_t raw[3];
@@ -626,14 +534,10 @@ static void foc_step_1khz(float dt)
         s_raw[0] = raw[0]; s_raw[1] = raw[1]; s_raw[2] = raw[2];
 
 #if USE_TWO_SHUNT
-        /* Two-shunt mode.  CS1 (phase A) reads about 0.18 V low on this
-         * board and cannot be trusted, so phase B and C are measured and
-         * phase A is reconstructed from Kirchhoff: Ia + Ib + Ic = 0.
-         * This is a standard technique - many industrial drives ship with
-         * only two shunts for exactly this reason. */
+        /* 两相重构：CS1 不可信，Ib+Ic 反推 Ia */
         s_ib = cs_raw_to_amp(raw[1], 1);
         s_ic = cs_raw_to_amp(raw[2], 2);
-        s_ia = -(s_ib + s_ic);   /* Kirchhoff: Ia + Ib + Ic = 0 */
+        s_ia = -(s_ib + s_ic);   /* 基尔霍夫：Ia + Ib + Ic = 0 */
 #else
         s_ia = cs_raw_to_amp(raw[0], 0);
         s_ib = cs_raw_to_amp(raw[1], 1);
@@ -699,10 +603,7 @@ static void foc_step_1khz(float dt)
     }
 
 
-    /* Recompute sin/cos HERE: the state machine above may have changed
-     * s_theta_e (open loop drives its own angle), so the values from the
-     * top of the function would rotate the vector at the wrong angle -
-     * which froze the SVPWM output completely. */
+    /* 上面的状态机可能改过电角度，必须在这里重算 sincos，否则矢量转错角度 */
     foc_sincos(s_theta_e, &s_th, &c_th);
 
     foc_inv_park_sc(&vdq, s_th, c_th, &vab);
@@ -710,9 +611,6 @@ static void foc_step_1khz(float dt)
     apply_duty(duty[0], duty[1], duty[2]);
 }
 
-/* ================================================================== */
-/* State helpers                                                       */
-/* ================================================================== */
 static void enter_idle(void)
 {
     s_state = ST_IDLE;
@@ -769,19 +667,13 @@ static void enter_position(float pos)
     log_printf("STATE: POSITION  target %d mrad\r\n", (int)(pos * 1000.0f));
 }
 
-/* ================================================================== */
-/* Serial command parser (very small)                                  */
-/* ================================================================== */
 static int s_rx_len;
 static char s_rxbuf[32];
 
 static void handle_command(const char *cmd)
 {
 
-    /* Safety interlock: if the power-on zero calibration failed the
-     * current feedback is meaningless.  Running a closed loop on bogus
-     * feedback saturates the voltage and cookes the motor, so refuse all
-     * motion commands until the board is power cycled. */
+    /* FAULT 互锁：零点校准失败时电流反馈无意义，拒绝所有运动命令 */
     if (s_state == ST_FAULT) {
         char cc = cmd[0];
         if (cc != 'h' && cc != 'H' && cc != 'q' && cc != 'Q' && cc != 's' && cc != 'S') {
@@ -801,12 +693,7 @@ static void handle_command(const char *cmd)
     case 'p': case 'P': enter_position(v);break;
     case 'r': case 'R':
     {
-        /* R<turns> : move RELATIVE to where we are now.
-         *   R1   -> one more revolution
-         *   R-2  -> two revolutions backwards
-         *   R0.5 -> half a revolution
-         * This removes the need to read the telemetry and do the
-         * absolute-angle arithmetic by hand before every demo. */
+        /* R<圈>：相对当前位置移动，钳位 ±50 圈 */
         float turns = (float)atof(&cmd[1]);
 
         if (turns > 50.0f)  { turns = 50.0f;  }
@@ -816,7 +703,7 @@ static void handle_command(const char *cmd)
     }
     case 'g': case 'G':
     {
-        /* G<kp_milli>,<ki_milli>  e.g. G1500,100 -> kp=1.5 ki=0.1 */
+        /* G<kp_milli>,<ki_milli>，如 G1500,100 */
         int ai = atoi(&cmd[1]);
         const char *cm = strchr(&cmd[1], ',');
         int bi = cm ? atoi(cm + 1) : 0;
@@ -845,8 +732,7 @@ static void handle_command(const char *cmd)
     }
     case 'f': case 'F':
     {
-        /* F<ms> : telemetry period in milliseconds (10 .. 2000).
-         * Handy for capturing step responses at a usable rate. */
+        /* F<ms>：遥测周期，10~2000 ms */
         int ms = atoi(&cmd[1]);
         if (ms < 10)   { ms = 10;   }
         if (ms > 2000) { ms = 2000; }
@@ -884,9 +770,6 @@ static void poll_uart(void)
         }
     }
 }
-/* ================================================================== */
-/* Public API                                                          */
-/* ================================================================== */
 void FocApp_Init(void)
 {
     int cal;
@@ -922,13 +805,8 @@ void FocApp_Init(void)
 
     HAL_Delay(200);
 
-    /* ---- power-on zero calibration, with retry ----
-     * The driver board may power up after the MCU (USB first, 12V later).
-     * Without 12V the DRV8316 has no AVDD, so the current-sense amps sit
-     * near 0 V and the calibration can only fail.  Instead of latching a
-     * FAULT on the first attempt, keep retrying for ~6 s: as soon as the
-     * 12V comes up the calibration succeeds and the drive becomes ready
-     * by itself. */
+    /* 零点校准：驱动板可能比 MCU 后上电，没 12V 时必然失败。
+     * 重试 12 次（约 6 s），等 12V 上来后自动恢复。 */
     {
         int retry;
 
@@ -936,7 +814,7 @@ void FocApp_Init(void)
         for (retry = 0; retry < 12; retry++) {
             cal = cs_calibrate();
             if (cal == 0) {
-                break;                                /* success */
+                break;                            /* 成功 */
             }
             if (retry == 0) {
                 log_printf("!! zero cal failed - waiting for the 12V driver supply...\r\n");
@@ -983,20 +861,17 @@ void FocApp_Loop(void)
     uint16_t raw[3];
     uint32_t now;
 
-    /* ---- serial ---- */
+    /* 串口 */
     poll_uart();
 
-    /* ---- 1 kHz tasks ---- */
+    /* 1 kHz 任务 */
     if (s_tick_1khz) {
         uint32_t n, dn;
         float dt;
 
         s_tick_1khz = 0u;
 
-        /* dt from the real interrupt count, not a fixed 1 kHz: the
-         * carrier flag can fire faster than the nominal divider, and
-         * using the measured interval keeps the electrical angle and
-         * every integrator correct regardless. */
+        /* dt 用中断计数实测，不假设固定 1 ms */
         n  = s_isr_count;
         dn = n - s_last_step;
         s_last_step = n;
@@ -1009,7 +884,7 @@ void FocApp_Loop(void)
 
         foc_step_1khz(dt);
 
-        /* publish feedback into the controller */
+        /* 反馈写进控制器 */
         s_ctrl.id_meas  = s_id;
         s_ctrl.iq_meas  = s_iq;
         s_ctrl.vel_meas = s_mech_vel;
@@ -1022,19 +897,15 @@ void FocApp_Loop(void)
         }
     }
 
-    /* ---- telemetry every 100 ms ---- */
-    now = s_isr_count / ISR_DIV_1KHZ;      /* milliseconds, from the carrier */
+    /* 遥测 */
+    now = s_isr_count / ISR_DIV_1KHZ;      /* 毫秒数，基准是载波计数 */
     if ((now - s_last_telemetry) < s_telemetry_ms) {
         return;
     }
     s_last_telemetry = now;
 
     {
-        /* Compact one-line telemetry - stays inside a typical serial
-         * terminal width so it never wraps. */
-        /* Compact, ASCII-only telemetry (AC6 cannot emit multibyte).
-         *   Torque = Iq, Ang = electrical angle, Pos = mech position,
-         *   State = state machine, Cur = phase currents              */
+        /* 一行遥测：Torque=Iq, Ang=电角度, Pos=位置, Cur=三相电流 */
         log_printf("Torque=%4dmA Ang=%3u Pos=%7d State=%-6s Cur=%4d,%4d,%4dmA\r\n",
                    (int)(s_iq * 1000.0f),
                    (unsigned)(s_theta_e * 57.29578f),

@@ -21,7 +21,7 @@
 /* USER CODE BEGIN Includes */
 #include "focapp.h"
 /* USER CODE END Includes */
-/* cmsis_os removed: bare-metal bring-up */
+/* 已移除 cmsis_os：裸机启动 */
 #include "i2c.h"
 #include "tim.h"
 #include "usart.h"
@@ -55,7 +55,7 @@
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
-/* void MX_FREERTOS_Init(void); removed */
+/* 已移除 void MX_FREERTOS_Init(void); 声明 */
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -73,29 +73,29 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-  *(volatile unsigned int*)0x20010000u = 0xA5A5A5A5u;  /* MARK-A: main entered */
+  *(volatile unsigned int*)0x20010000u = 0xA5A5A5A5u;  /* 标记 A：已进入 main */
 
   /* USER CODE END 1 */
 
-  /* MCU Configuration--------------------------------------------------------*/
+  /* MCU 配置 ----------------------------------------------------------------*/
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  /* 复位所有外设，初始化 Flash 接口和 SysTick */
   HAL_Init();
 
   /* USER CODE BEGIN Init */
 
   /* USER CODE END Init */
 
-  /* Configure the system clock */
+  /* 配置系统时钟 */
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
 
   /* USER CODE END SysInit */
 
-  /* Initialize all configured peripherals */
+  /* 初始化已配置的外设 */
   MX_GPIO_Init();
-  /* USART1 / I2C1 / TIM3-PWM / TIM2 skipped: selftest owns USART2, TIM1, TIM3-encoder, ADC1 */
+  /* 跳过 USART1 / I2C1 / TIM3-PWM / TIM2：本工程用 USART2、TIM1、TIM3 编码器、ADC1 */
   FocApp_Init();
   /* USER CODE BEGIN 2 */
 
@@ -110,7 +110,7 @@ int main(void)
 
   /* We should never get here as control is now taken by the scheduler */
 
-  /* Infinite loop */
+  /* 主循环 */
   /* USER CODE BEGIN WHILE */
   while (1)
   {

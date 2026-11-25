@@ -1,22 +1,11 @@
-/**
- * @file    foc_core.c
- * @brief   FOC mathematical core - implementation
- *
- *  Pure math, no peripheral access.  Two reasons for keeping it clean:
- *    1) it can be verified on a PC / in a unit test
- *    2) the 20 kHz ISR stays short and readable
- */
+/* foc_core.c Clarke/Park/反Park/SVPWM、sin-cos 查表、数学自检 */
 
 #include "foc_core.h"
 #include <math.h>
 
-/* ================================================================== */
-/* Transforms                                                          */
-/* ================================================================== */
-
 void foc_clarke(float ia, float ib, float ic, foc_ab_t *out)
 {
-    (void)ic;   /* ia + ib + ic == 0, so ic is redundant */
+    (void)ic;   /* ia+ib+ic=0，ic 冗余 */
 
     out->alpha = ia;
     out->beta  = (ia + 2.0f * ib) * FOC_1_SQRT3;
@@ -40,10 +29,6 @@ void foc_inv_park(const foc_dq_t *in, float theta, foc_ab_t *out)
     out->beta  = in->d * s + in->q * c;
 }
 
-/* ================================================================== */
-/* SVPWM                                                               */
-/* ================================================================== */
-
 void foc_svpwm(float alpha, float beta, float vdc, float duty[3])
 {
     float va, vb, vc;
@@ -51,18 +36,17 @@ void foc_svpwm(float alpha, float beta, float vdc, float duty[3])
     float inv_vdc;
 
     if (vdc < 1.0f) {
-        /* no bus voltage -> safe 50 % (zero average phase voltage) */
+        /* 母线未上电：三相 50% */
         duty[0] = duty[1] = duty[2] = 0.5f;
         return;
     }
     inv_vdc = 1.0f / vdc;
 
-    /* inverse Clarke: alpha/beta -> three phase voltages */
     va = alpha;
     vb = -0.5f * alpha + FOC_SQRT3_2 * beta;
     vc = -0.5f * alpha - FOC_SQRT3_2 * beta;
 
-    /* mid-point injection: this is the SVPWM zero-vector placement */
+    /* 中点注入 = SVPWM 零矢量对称分配，因此不需要判扇区 */
     vmax = va;
     if (vb > vmax) vmax = vb;
     if (vc > vmax) vmax = vc;
@@ -73,20 +57,15 @@ void foc_svpwm(float alpha, float beta, float vdc, float duty[3])
 
     voff = -0.5f * (vmax + vmin);
 
-    /* scale into 0..1, centre at 50 % */
     duty[0] = (va + voff) * inv_vdc + 0.5f;
     duty[1] = (vb + voff) * inv_vdc + 0.5f;
     duty[2] = (vc + voff) * inv_vdc + 0.5f;
 
-    /* hard clamp - a saturated duty would short the bridge */
+    /* 钳位：占空比饱和会上下桥直通 */
     duty[0] = foc_clampf(duty[0], 0.0f, 1.0f);
     duty[1] = foc_clampf(duty[1], 0.0f, 1.0f);
     duty[2] = foc_clampf(duty[2], 0.0f, 1.0f);
 }
-
-/* ================================================================== */
-/* Self-test                                                           */
-/* ================================================================== */
 
 static int near(float a, float b, float tol)
 {
@@ -102,8 +81,8 @@ int foc_core_selftest(void)
     foc_dq_t dq;
     float duty[3];
 
-    /* ---- 1) Clarke: balanced set must give |I| = amplitude ---- */
-    /* ia = A*cos(t), ib = A*cos(t-120), ic = A*cos(t+120) */
+    /* 1) Clarke：幅值不变 */
+    /* 平衡三相：A·cos(t)、A·cos(t−120°)、A·cos(t+120°) */
     {
         const float A = 1.0f;
         const float t = 0.7f;
@@ -112,17 +91,15 @@ int foc_core_selftest(void)
         float ic = A * cosf(t + 2.0943951f);
 
         foc_clarke(ia, ib, ic, &ab);
-        /* magnitude of (alpha,beta) must equal A */
         if (!near(sqrtf(ab.alpha * ab.alpha + ab.beta * ab.beta), A, 1e-3f)) {
             fail++;
         }
-        /* and ia + ib + ic must be ~0 */
         if (!near(ia + ib + ic, 0.0f, 1e-3f)) {
             fail++;
         }
     }
 
-    /* ---- 2) Park / inverse Park round trip ---- */
+    /* 2) Park / 反Park 往返 */
     {
         foc_dq_t in, back;
         foc_ab_t ab2;
@@ -138,13 +115,13 @@ int foc_core_selftest(void)
         if (!near(back.q, in.q, 1e-3f)) fail++;
     }
 
-    /* ---- 3) SVPWM: zero vector -> all 50 % ---- */
+    /* 3) 零矢量 -> 三相 50% */
     foc_svpwm(0.0f, 0.0f, 12.0f, duty);
     if (!near(duty[0], 0.5f, 1e-4f)) fail++;
     if (!near(duty[1], 0.5f, 1e-4f)) fail++;
     if (!near(duty[2], 0.5f, 1e-4f)) fail++;
 
-    /* ---- 4) SVPWM: max linear vector -> one phase ~0.933, one ~0.067 */
+    /* 4) 最大线性矢量 -> 0.933 / 0.067 */
     {
         float vmax_lin = 12.0f / FOC_SQRT3;   /* 6.928 V */
         float hi = 0.0f, lo = 1.0f;
@@ -154,12 +131,11 @@ int foc_core_selftest(void)
             if (duty[i] > hi) hi = duty[i];
             if (duty[i] < lo) lo = duty[i];
         }
-        /* expect ~0.9333 and ~0.0667 */
         if (!near(hi, 0.9333f, 2e-3f)) fail++;
         if (!near(lo, 0.0667f, 2e-3f)) fail++;
     }
 
-    /* ---- 5) SVPWM: duty stays inside 0..1 for a rotating vector ---- */
+    /* 5) 旋转矢量占空比不越界 */
     {
         float th;
         for (th = 0.0f; th < FOC_2PI; th += 0.31f) {
@@ -175,9 +151,8 @@ int foc_core_selftest(void)
         }
     }
 
-    /* ---- 6) Clarke+Park of a pure q-axis current stays on q ---- */
+    /* 6) 纯 q 轴电流经变换仍在 q 轴 */
     {
-        /* build ia/ib corresponding to Id=0, Iq=A at angle th */
         const float A = 0.5f;
         const float th = 0.9f;
         foc_dq_t src, got;
@@ -195,10 +170,6 @@ int foc_core_selftest(void)
     (void)dq;
     return fail;
 }
-
-/* ================================================================== */
-/* Fast sine / cosine lookup table                                     */
-/* ================================================================== */
 
 #define SC_TABLE_BITS   8
 #define SC_TABLE_SIZE   (1 << SC_TABLE_BITS)          /* 256 */
@@ -240,7 +211,7 @@ void foc_sincos(float theta, float *s, float *c)
     s1 = s_sin_tab[i + 1];
     sv = s0 + frac * (s1 - s0);
 
-    /* cos(x) = sin(x + 90 deg) -> shift the index by a quarter table */
+    /* cos = sin 平移 1/4 表长 */
     i += SC_TABLE_SIZE / 4;
     if (i > SC_TABLE_SIZE) {
         i -= SC_TABLE_SIZE;
