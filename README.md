@@ -7,12 +7,13 @@
 
 > **📦 版本说明**
 >
-> 本仓库包含两代固件：
+> 本仓库包含三代固件：
 >
 > | 版本 | 位置 | 说明 |
 > |---|---|---|
 > | **v1 单机版** | **`V1/`** | 裸机三环 FOC，串口调试 |
 > | **v2 CAN 升级版** | **`V2/`** | **FreeRTOS + CAN Bootloader + UDS 双区 OTA** |
+> | **v3 重写版** | **`V3/`** | **6 路互补 PWM + GenBotter PD6010B 驱动板 + CANopen CiA402** |
 >
 > v2 在 v1 的 FOC 控制核心基础上增加了 **CAN 总线在线固件升级**：
 > A/B 双区、硬件 CRC32 校验、启动确认、失败自动回滚，App 通过
@@ -36,7 +37,15 @@ FOC/
 │   ├── app/         A 区 + B 区两套工程
 │   ├── tools/       OTA 上位机工具
 │   └── README.md
-└── 硬件资料/       两代共用的硬件资料
+├── V3/            v3 重写版：PD6010B 驱动板 + 6 路 PWM + CANopen
+│   ├── app/         应用（FOC + CANopen + 二进制协议）
+│   ├── bootloader/  CAN Bootloader
+│   ├── tools/       OTA 工具
+│   ├── 测试数据/    v1 时代的波形与阶跃数据
+│   ├── README.md    架构 / 参数 / 实测 / 已知限制
+│   ├── 接线说明.md  PD6010B 接线（主）
+│   └── 验收记录.md  自动验收 14/14 + CANopen 验收
+└── 硬件资料/       共用硬件资料
     └── MiniV2资料/  SimpleFOC mini V2（DRV8316）规格书与接线图
 ```
 
@@ -66,7 +75,7 @@ FOC/
 | 部件 | 型号 |
 |---|---|
 | 主控 | STM32F407VET6 最小系统板（168 MHz） |
-| 驱动 | SimpleFOC mini V2（DRV8316，12 V，2 A） |
+| 驱动 | SimpleFOC mini V2（DRV8316，12 V，2 A）→ V3 换 **GenBotter PD6010B**（12~60 V / 10 A，6 路 PWM） |
 | 电机 | 2804 云台电机（12N14P，7 极对，Kv 110） |
 | 编码器 | MT6701 磁编码器（ABZ，14 bit） |
 | 电源 | 12 V / 2 A（经 2 A 保险丝） |
