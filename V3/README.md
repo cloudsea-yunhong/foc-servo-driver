@@ -226,10 +226,6 @@ CSP: 0x6060=8, 0x607A=500 → TPDO 位置 0→435   ✅
 **原因：** CAN 总线缺 120 Ω 终端电阻 → PCAN-USB 发送几帧后 bus-off，MCU TEC=128。
 **处理：** 接上 120Ω 终端电阻后，`canopen_test.py` 全部通过（SDO/NMT/CiA402/CSP/TPDO）。
 
-### ③ 编码器 Z 相未用
-
-MT6701 的 Z 相悬空，V3 只用 A/B。
-
 ---
 
 ## 8. 换板记录 & 踩过的坑（V3）
