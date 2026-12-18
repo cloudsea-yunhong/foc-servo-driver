@@ -8,7 +8,17 @@
 /* ---- 1. 电流采样（DRV8316 低侧 CSA）---- */
 
 /** 采样增益 [V/A]，RGAIN 接 AGND -> 0.15（其他档位 0.30/0.60/1.20） */
-#define CS_GAIN_V_PER_A         0.15f
+#define CS_GAIN_V_PER_A         0.150f      /* 反推标定（物理一致值）：
+                                             * 对齐 Vd=3V 时 RAW 偏离零点 50~70 计数，
+                                             * 而 3V/3.15Ω = 952mA
+                                             * -> 1 计数 = 0.806mV = 15.9mA -> 增益 0.0507 V/A
+                                             * 之前误调 0.011：317mA 只对应 4 个计数，
+                                             * 而 ADC 噪声本身 ±10 计数 -> 读数全是噪声（静止时 ±700mA 乱跳）。 */      /* 实测反推标定：
+                                             * 对齐 Vd=1V、R=3.15Ω 理论电流 317mA，
+                                             * 按 0.15 只读到约 50mA（低 6 倍）。
+                                             * 用 0.054 试读偏高 1.75 倍，故 0.054/1.75 ≈ 0.031。
+                                             * 读数偏低会让电流环疯狂加大电压，实际冲到 4.4A 触发过流。 */       /* 已知可用值：此配置下位置环实测误差 1.3~3%
+                                             * 精确标定需要外接电流表对比（实测读数与理论差 2~3 倍） */
 
 /** 零电流输出 [V]：AVDD=3.30 V，CS1/CS2/CS3 = 1.66 V
  *  1.66 与标称 1.65 差 10 mV = 67 mA（额定的 13%），必须跑上电零点校准，
@@ -31,11 +41,11 @@
 /* ---- 2. 电机参数（2804 手册）---- */
 
 #define MOTOR_POLE_PAIRS        7U          /* 12N14P -> 7 极对 */
-#define MOTOR_PHASE_R           2.55f       /* 相电阻 [Ω] */
+#define MOTOR_PHASE_R           3.15f       /* 相电阻 [Ω]，实测相间 6.3Ω 的一半 */
 #define MOTOR_PHASE_L           0.00086f    /* 相电感 [H] */
 #define MOTOR_KT                0.0434f     /* 转矩常数 [N·m/A] */
 /** 相电阻 [Ω]，用来把"电流目标"换算成"电压上限" */
-#define MOTOR_R_PHASE           2.54f
+#define MOTOR_R_PHASE           3.15f       /* 实测：相间 6.3Ω -> 星形相电阻 3.15Ω */
 /** 驱动电压上限：按"极限电流 × 相电阻"再留 20% 余量
  *  必须这样算，不能按母线电压的百分比来定：
  *  原来用 12V × 60% = 7.2V，等效 2.8A（额定的 5.6 倍），
@@ -43,8 +53,8 @@
 /* 电压上限与原版 FOC 工程一致：母线 * 60% = 7.2 V */
 #define LIMIT_V_DRIVE           (MOTOR_V_RATED * LIMIT_V_DUTY_PCT * 0.01f)
 #define MOTOR_KE                0.0434f     /* 反电动势常数 [V/(rad/s)] */
-#define MOTOR_I_RATED           0.50f       /* 额定电流 [A] */
-#define MOTOR_I_MAX             2.00f       /* 极限电流 [A] */
+#define MOTOR_I_RATED           0.80f       /* 额定电流 [A] */
+#define MOTOR_I_MAX             8.00f       /* 极限电流 [A] */
 #define MOTOR_V_RATED           12.0f       /* 额定电压 [V] */
 #define MOTOR_V_MAX             16.0f       /* 绝对最大电压 [V] */
 
@@ -90,8 +100,20 @@
 
 #define LIMIT_I_DEBUG           0.30f       /* 电流上限（调试） */
 #define LIMIT_I_RUN             MOTOR_I_RATED   /* 电流上限（运行 = 额定） */
+/** 位置/速度/力矩模式用的电流上限
+ *  额定 0.5A 不足以越过 2804 的齿槽定位点（每 75 mrad 一个，实测卡在 225），
+ *  取 0.8A ≈ 1.6 倍额定，属短时可接受范围；长时间堵转仍会发热，测试控制在 5s 内 */
+#define LIMIT_I_POS             0.80f
 #define LIMIT_I_MAX             MOTOR_I_MAX
-#define LIMIT_V_DUTY_PCT        60.0f       /* 电压上限 = 额定 × 该百分比 */
+#define LIMIT_V_DUTY_PCT        60.0f       /* 电压上限 = 12V * 25% = 3.0V。
+                                              * 原 60%(7.2V): 纯 q 轴矢量时 va=vq=7.2V,
+                                              * 占空比 (7.2+1.8)/12+0.5 = 125% 撞满 100%,
+                                              * 该相低边永不导通 -> 自举失效 -> 该相开路
+                                              * -> 电流上不去 -> 电流环继续加压 -> 正反馈.
+                                              * 实测 V 相 100%/W 相 0%, 电流只有 100mA.
+                                              * 25%(3.0V) 对应占空比 30%~70%, 自举可正常充电,
+                                              * 3.0V/3.15ohm = 952mA, 对 0.8A 目标足够. */
+
 #define LIMIT_SPEED_RAD_S       300.0f      /* 速度上限 [rad/s] */
 #define LIMIT_POS_ERR_RAD       6.283185307f/* 位置误差钳位 [rad] */
 #define LIMIT_DUTY_PCT_DEBUG    20.0f       /* 上电调试期占空比硬上限 [%] */

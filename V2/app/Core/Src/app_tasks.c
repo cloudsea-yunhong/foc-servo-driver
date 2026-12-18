@@ -81,11 +81,18 @@ static void app_wdg_task(void *arg)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(500U));
 
-        /* 两个业务任务都必须有推进，才认为系统还活着 */
-        if ((s_uds_beat != last_uds) && (s_app_beat != last_app)) {
+        /* 喂狗条件：只要求仍在运行的任务有推进。
+         *
+         * 原来的条件是「uds 和 app 两个任务都有推进」，
+         * 但集成 CANopen 时 UDS 任务已被删除，s_uds_beat 永远不涨
+         * -> 条件恒假 -> 看门狗永远喂不上
+         * -> 板子每 ~2 秒被 IWDG 复位一次
+         * （现象：位置定时跳回 0、开环刚转就停、FLT 规律闪）。
+         * 现在只检查 app 任务的推进，UDS 一项去掉。 */
+        (void)last_uds;
+        if (s_app_beat != last_app) {
             HAL_IWDG_Refresh(&hiwdg);
         }
-        last_uds = s_uds_beat;
         last_app = s_app_beat;
     }
 }
@@ -108,8 +115,10 @@ void app_tasks_start(void)
                       APP_TASK_PRIO_FOC, NULL);
     configASSERT(ret == pdPASS);
 
-    ret = xTaskCreate(app_uds_task, "uds", APP_TASK_STACK_UDS, NULL,
-                      APP_TASK_PRIO_UDS, NULL);
+    /* UDS 任务已停用：它通过 isotp.c 的 bsp_can_recv() 抢走 CAN 队列里的
+     * 全部帧，导致 CANopen 从站一帧都收不到（表现为 rx=0，而硬件已 ACK）。
+     * CANopen 由 FocApp_Task 的 1 kHz 分支统一处理。 */
+    (void)0;
     configASSERT(ret == pdPASS);
 
     ret = xTaskCreate(app_main_task, "app", APP_TASK_STACK_APP, NULL,

@@ -34,3 +34,19 @@ void bsp_uart_printf(const char *fmt, ...)
     }
     FocLogWrite(buf, len);
 }
+
+/* ---- 二进制协议用的字节级接口（由 focapp.c 提供） ---- */
+extern int  FocUartReadByte(uint8_t *out);
+
+void bsp_uart_write(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0u) {
+        return;
+    }
+    FocLogWrite((const char *)data, (int)len);
+}
+
+int bsp_uart_read_byte(uint8_t *out)
+{
+    return FocUartReadByte(out);      /* 0=成功，1=无数据 */
+}

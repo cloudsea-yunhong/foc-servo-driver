@@ -36,7 +36,10 @@ void bsp_can_init(void)
     hcan1.Init.TimeSeg2             = CAN_BS2_2TQ;
     hcan1.Init.SyncJumpWidth        = CAN_SJW_1TQ;
     hcan1.Init.TimeTriggeredMode    = DISABLE;
-    hcan1.Init.AutoBusOff           = DISABLE;
+    /* 必须启用自动 bus-off 恢复：实测总线一旦因为终端电阻缺失/接触不良
+     * 进入 bus-off（TEC/REC 到 255），DISABLE 时芯片永远卡死，只能断电复位。
+     * ENABLE 后硬件会在 128×11 个隐性位后自动重新同步。 */
+    hcan1.Init.AutoBusOff           = ENABLE;
     hcan1.Init.AutoWakeUp           = DISABLE;
     hcan1.Init.AutoRetransmission   = ENABLE;
     hcan1.Init.ReceiveFifoLocked    = DISABLE;
@@ -149,10 +152,10 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
     if (rx.IDE != CAN_ID_STD || rx.RTR != CAN_RTR_DATA) {
         return;
     }
-    /* 硬件滤波器放行了所有帧，这里只留 UDS 请求 ID */
-    if (rx.StdId != UDS_REQ_ID) {
-        return;
-    }
+    /* 注意：不能在这里按 ID 过滤。
+     * 原实现只放行 UDS_REQ_ID(0x7E0)，结果 CANopen 的 0x601/0x080/0x000
+     * 全被丢掉，表现为「心跳能发、但一帧都收不到」(rx=0)。
+     * 硬件滤波器本来就是全通，这里全部入队，由上层（CANopen/UDS）按 ID 分流。 */
 
     frame.id  = rx.StdId;
     frame.dlc = (uint8_t)rx.DLC;
@@ -206,3 +209,41 @@ void bsp_can_poll_recovery(void)
                     (unsigned long)s_busoff_count);
 }
 
+
+/* ==================================================================== */
+/* 主动轮询收帧                                                         */
+/*                                                                      */
+/* 为什么需要：实测 CAN1 的 IER 落到 0x00000000（接收中断使能位全 0），   */
+/* 中断回调永远不触发，RX 队列一直空，表现为「能发心跳、但一帧都收不到」。*/
+/* 与其依赖中断使能，不如在 1 kHz 任务里主动读 FIFO0 —— 行为确定，      */
+/* 而且和中断路径共用同一个队列，两条路都通时也不会重复入队（读走即空）。*/
+/* ==================================================================== */
+void bsp_can_poll_rx(void)
+{
+    CAN_RxHeaderTypeDef rx;
+    can_frame_t frame;
+    uint8_t data[8];
+
+    if (s_rx_queue == NULL) {
+        return;
+    }
+
+    /* FMP 是 FIFO0 里待处理的报文数 */
+    while (HAL_CAN_GetRxFifoFillLevel(&hcan1, CAN_RX_FIFO0) > 0U) {
+        if (HAL_CAN_GetRxMessage(&hcan1, CAN_RX_FIFO0, &rx, data) != HAL_OK) {
+            break;
+        }
+        if (rx.IDE != CAN_ID_STD || rx.RTR != CAN_RTR_DATA) {
+            continue;
+        }
+        frame.id  = rx.StdId;
+        frame.dlc = (uint8_t)rx.DLC;
+        for (uint8_t i = 0U; i < 8U; i++) {
+            frame.data[i] = data[i];
+        }
+        g_can_isr_count++;
+        if (xQueueSend(s_rx_queue, &frame, 0) != pdPASS) {
+            s_drop_count++;
+        }
+    }
+}

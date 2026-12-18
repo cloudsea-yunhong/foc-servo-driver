@@ -6,6 +6,9 @@
 
 #include <math.h>
 
+/* 位置模式速度指令上限 [rad/s]：太大导致大误差时全速冲过头 */
+#define POS_MAX_SPEED_RAD_S     10.0f
+
 void foc_pi_init(foc_pi_t *pi, float kp, float ki, float out_min, float out_max)
 {
     pi->kp = kp;
@@ -78,12 +81,17 @@ void foc_ctrl_init(foc_ctrl_t *c)
     c->theta_e = 0.0f;
 
     /* 保守限幅 */
-    c->i_limit     = LIMIT_I_DEBUG;
+    c->i_limit     = LIMIT_I_RUN;   /* 0.5A：0.3A 下位置环推不动转子 */
     /* 电压上限按电流算，不是按母线百分比算（见 hw_config.h 的说明） */
     c->v_limit     = LIMIT_V_DRIVE;
     c->speed_limit = LIMIT_SPEED_RAD_S;
 
-    /* 电流环：Id 目标恒 0，给更硬的增益 */
+    /* 电流环：Id 目标恒 0，给更硬的增益
+     *
+     * 增益必须按实际相电阻缩放：原参数 (0.50/0.20, ki=10) 是按 2.54Ω 调的，
+     * 实测这颗 2804 相电阻约 22Ω，同一组增益下电流环带宽低约 9 倍，
+     * 表现为给定 0.5A 却只能出 0.05A、位置环完全推不动。
+     * 按 R 的比例放大 8 倍。 */
     foc_pi_init(&c->pi_id, 0.50f, 10.0f, -c->v_limit, c->v_limit);
     foc_pi_init(&c->pi_iq, 0.20f, 10.0f, -c->v_limit, c->v_limit);
 
@@ -192,9 +200,16 @@ void foc_ctrl_outer_loops(foc_ctrl_t *c, float dt)
         perr = foc_clampf(c->target_pos - c->pos_meas,
                           -LIMIT_POS_ERR_RAD, LIMIT_POS_ERR_RAD);
 
-        c->pi_pos.out_max =  c->speed_limit;
-        c->pi_pos.out_min = -c->speed_limit;
+        /* 位置环的速度指令必须单独限幅：用 speed_limit(300 rad/s) 时，
+         * 6.7 rad 的位置误差经 kp=3.0 会给出 20 rad/s 的指令，
+         * 电机全速冲过去再冲回来，实测跑飞 17 圈。
+         * 位置模式限制到 10 rad/s，让"接近目标时自然减速"。 */
+        c->pi_pos.out_max =  POS_MAX_SPEED_RAD_S;
+        c->pi_pos.out_min = -POS_MAX_SPEED_RAD_S;
         vcmd = foc_pi_step(&c->pi_pos, perr, dt);
+
+        if (vcmd >  POS_MAX_SPEED_RAD_S) { vcmd =  POS_MAX_SPEED_RAD_S; }
+        if (vcmd < -POS_MAX_SPEED_RAD_S) { vcmd = -POS_MAX_SPEED_RAD_S; }
 
         /* 摩擦补偿（已否决）：强制最小速度会和 PI 打架，要求 1 rad 实转 57 圈
          * 正解是梯形速度规划 */

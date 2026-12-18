@@ -464,6 +464,16 @@
               <FileType>1</FileType>
               <FilePath>..\Core\Src\foc_ctrl.c</FilePath>
             </File>
+            <File>
+              <FileName>canopen.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\canopen.c</FilePath>
+            </File>
+            <File>
+              <FileName>bsp_proto.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\bsp_proto.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

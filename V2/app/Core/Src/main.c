@@ -117,7 +117,7 @@ int main(void)
 
     bsp_can_init();
 
-    app_uds_init();
+    /* app_uds_init();  —— 已由 CANopen 取代，避免和它抢 CAN 帧 */
 
     /* 创建 FOC/UDS/应用/看门狗四个任务并启动调度器；不会返回 */
     app_tasks_start();

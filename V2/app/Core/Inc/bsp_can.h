@@ -16,5 +16,6 @@ uint8_t bsp_can_send(uint32_t id, const uint8_t *data, uint8_t dlc);
 uint8_t bsp_can_recv(can_frame_t *frame, uint32_t timeout_ms);
 uint32_t bsp_can_busoff_count(void);
 void bsp_can_poll_recovery(void);
+void bsp_can_poll_rx(void);    /* 主动轮询 FIFO0（不依赖中断） */
 
 #endif /* __BSP_CAN_H */
